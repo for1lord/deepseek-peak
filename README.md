@@ -1,6 +1,10 @@
 # deepseek-peak
 
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 Трей-индикатор скидки DeepSeek API (off-peak) для Windows. Один exe без внешних зависимостей: нужны только системные DLL Windows 10/11.
+
+![Окно программы](assets/preview.png)
 
 ## Что показывает
 
@@ -37,3 +41,7 @@ cargo build --release
 ## Готовый exe
 
 В [Releases](https://github.com/for1lord/deepseek-peak/releases). Положите `deepseek-peak.exe` и `deepseek-peak.conf` в одну папку и запустите.
+
+## Лицензия
+
+[MIT](LICENSE).
