@@ -1,4 +1,4 @@
-﻿#![windows_subsystem = "windows"]
+#![windows_subsystem = "windows"]
 
 use std::ffi::c_void;
 use std::fs;
@@ -410,11 +410,15 @@ fn discount_text(cfg: &Config, now_secs: u64) -> (String, String) {
     if cfg.windows.is_empty() {
         return ("СКИДКА ВСЁ ВРЕМЯ".to_string(), format!("пиковых окон нет, множитель ×{}", cfg.discount));
     }
+    let now = utc_from_unix(now_secs);
+    let peak = is_peak(&now, cfg);
+    if !peak && now.weekday >= 5 {
+        return ("СЕЙЧАС ВЫХОДНЫЕ".to_string(), format!("действует скидка {}", percent(cfg.discount)));
+    }
     if let Some((start, end)) = discount_window(now_secs, cfg) {
         let (sh, sm) = unsafe { local_hm(start) };
         let (eh, em) = unsafe { local_hm(end) };
         let head = format!("СКИДКА С {:02}:{:02} ДО {:02}:{:02}", sh, sm, eh, em);
-        let peak = is_peak(&utc_from_unix(now_secs), cfg);
         let sub = if peak {
             let delta = (start.saturating_sub(now_secs) + 59) / 60;
             format!("сейчас полная цена, начнётся через {} ч {:02} мин", delta / 60, delta % 60)
