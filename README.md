@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Трей-индикатор скидки DeepSeek API (off-peak) для Windows. Один exe без внешних зависимостей: нужны только системные DLL Windows 10/11.
+Трей-индикатор скидки DeepSeek API (off-peak) для Windows. Один exe без внешних зависимостей: нужны только системные DLL Windows 10/11. Конфиг создаётся сам при первом запуске.
 
 ![Окно программы](assets/preview.png)
 
@@ -16,7 +16,7 @@
 
 ## Конфиг
 
-`deepseek-peak.conf` лежит рядом с exe. Всё расписание в нём, в коде расписания нет. Время — UTC.
+При первом запуске exe создаёт `%TEMP%\deepseek-peak\deepseek-peak.conf`. Путь берётся через системный API временного каталога. Всё расписание в этом файле, в коде расписания нет. Время — UTC. Если временные файлы Windows удалены, конфиг пересоздастся со значениями по умолчанию.
 
 ```ini
 peak = 01:00-04:00 Mon-Fri
@@ -43,7 +43,7 @@ cargo build --release
 
 ## Готовый exe
 
-В [Releases](https://github.com/for1lord/deepseek-peak/releases). Положите `deepseek-peak.exe` и `deepseek-peak.conf` в одну папку и запустите.
+В [Releases](https://github.com/for1lord/deepseek-peak/releases). Скачайте `deepseek-peak.exe` и запустите.
 
 ## Лицензия
 

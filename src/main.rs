@@ -1,7 +1,8 @@
 #![windows_subsystem = "windows"]
 
-use std::ffi::c_void;
+use std::ffi::{c_void, OsString};
 use std::fs;
+use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::OnceLock;
@@ -62,6 +63,7 @@ struct NotifyIconDataW {
 #[link(name = "kernel32")]
 extern "system" {
     fn GetModuleHandleW(name: *const u16) -> HINSTANCE;
+    fn GetTempPathW(n_buffer_length: u32, lp_buffer: *mut u16) -> u32;
     fn SystemTimeToTzSpecificLocalTime(zone: *const c_void, utc: *const SysTimeW, local: *mut SysTimeW) -> i32;
     fn CreateMutexW(attrs: *mut c_void, owner: i32, name: *const u16) -> *mut c_void;
     fn GetLastError() -> u32;
@@ -201,6 +203,9 @@ const TIMER_ID: usize = 1;
 const ERROR_ALREADY_EXISTS: u32 = 183;
 const WINDOW_CLASS: &str = "DeepSeekPeakWindow";
 const INSTANCE_MUTEX: &str = "Local\\DeepSeekPeakInstance";
+const APP_DIR: &str = "deepseek-peak";
+const CONFIG_NAME: &str = "deepseek-peak.conf";
+const DEFAULT_CONFIG: &str = include_str!("../deepseek-peak.conf");
 const MENU_OPEN: i32 = 1;
 const MENU_EXIT: i32 = 2;
 const WM_LBUTTONUP: usize = 0x0202;
@@ -336,13 +341,24 @@ fn load_config(path: &Path) -> Result<Config, String> {
     parse_config(&text)
 }
 
-fn find_config() -> Option<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() { candidates.push(dir.join("deepseek-peak.conf")); }
+fn ensure_config_in(base: &Path) -> Result<PathBuf, String> {
+    let dir = base.join(APP_DIR);
+    let path = dir.join(CONFIG_NAME);
+    if !path.is_file() {
+        fs::create_dir_all(&dir).map_err(|e| format!("{}: {}", dir.display(), e))?;
+        fs::write(&path, DEFAULT_CONFIG).map_err(|e| format!("{}: {}", path.display(), e))?;
     }
-    if let Ok(cwd) = std::env::current_dir() { candidates.push(cwd.join("deepseek-peak.conf")); }
-    candidates.into_iter().find(|p| p.is_file())
+    Ok(path)
+}
+
+unsafe fn temp_config_path() -> Result<PathBuf, String> {
+    let mut buf = vec![0u16; 32768];
+    let len = GetTempPathW(buf.len() as u32, buf.as_mut_ptr());
+    if len == 0 || len as usize >= buf.len() {
+        return Err("не удалось получить временный каталог Windows".to_string());
+    }
+    let temp = PathBuf::from(OsString::from_wide(&buf[..len as usize]));
+    ensure_config_in(&temp)
 }
 
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
@@ -742,9 +758,9 @@ fn main() {
         let scale = GetDeviceCaps(screen, 88) as f64 / 96.0;
         ReleaseDC(ptr::null_mut(), screen);
 
-        let config_path = match find_config() {
-            Some(p) => p,
-            None => { message_box("Файл deepseek-peak.conf не найден рядом с exe.", "DeepSeek API — цена"); return; }
+        let config_path = match temp_config_path() {
+            Ok(p) => p,
+            Err(e) => { message_box(&format!("Не удалось создать конфиг:\n\n{}", e), "DeepSeek API — цена"); return; }
         };
         let cfg = match load_config(&config_path) {
             Ok(c) => c,
@@ -900,5 +916,18 @@ mod tests {
         let now = unix_utc(2026, 1, 3, 12, 0);
         assert!(is_peak(&utc_from_unix(now), &cfg));
         assert_eq!(discount_text(&cfg, now).0, "СКИДКА НЕ ДЕЙСТВУЕТ");
+    }
+
+    #[test]
+    fn test_default_config_created_and_preserved() {
+        let base = std::env::temp_dir().join(format!("deepseek-peak-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let path = ensure_config_in(&base).unwrap();
+        let cfg = load_config(&path).unwrap();
+        assert!(!cfg.windows.is_empty());
+        fs::write(&path, "discount = 0.4\n").unwrap();
+        assert_eq!(ensure_config_in(&base).unwrap(), path);
+        assert_eq!(fs::read_to_string(&path).unwrap(), "discount = 0.4\n");
+        let _ = fs::remove_dir_all(&base);
     }
 }
