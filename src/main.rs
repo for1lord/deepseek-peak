@@ -63,11 +63,16 @@ struct NotifyIconDataW {
 extern "system" {
     fn GetModuleHandleW(name: *const u16) -> HINSTANCE;
     fn SystemTimeToTzSpecificLocalTime(zone: *const c_void, utc: *const SysTimeW, local: *mut SysTimeW) -> i32;
+    fn CreateMutexW(attrs: *mut c_void, owner: i32, name: *const u16) -> *mut c_void;
+    fn GetLastError() -> u32;
+    fn SetLastError(err: u32);
+    fn CloseHandle(handle: *mut c_void) -> i32;
 }
 
 #[link(name = "user32")]
 extern "system" {
     fn RegisterClassW(class: *const WndClassW) -> u16;
+    fn FindWindowW(class_name: *const u16, window_name: *const u16) -> HWND;
     fn CreateWindowExW(
         ex_style: u32, class_name: *const u16, title: *const u16, style: u32,
         x: i32, y: i32, w: i32, h: i32, parent: HWND, menu: HMENU, instance: HINSTANCE, param: *mut c_void,
@@ -159,6 +164,8 @@ const WM_DESTROY: u32 = 0x0002;
 const WM_SIZE: u32 = 0x0005;
 const WM_PAINT: u32 = 0x000f;
 const WM_CLOSE: u32 = 0x0010;
+const WM_QUERYENDSESSION: u32 = 0x0011;
+const WM_ENDSESSION: u32 = 0x0016;
 const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_TIMER: u32 = 0x0113;
@@ -191,6 +198,9 @@ const NIF_TIP: u32 = 4;
 const TRAY_ID: u32 = 1;
 const TRAY_MSG: u32 = WM_APP + 1;
 const TIMER_ID: usize = 1;
+const ERROR_ALREADY_EXISTS: u32 = 183;
+const WINDOW_CLASS: &str = "DeepSeekPeakWindow";
+const INSTANCE_MUTEX: &str = "Local\\DeepSeekPeakInstance";
 const MENU_OPEN: i32 = 1;
 const MENU_EXIT: i32 = 2;
 const WM_LBUTTONUP: usize = 0x0202;
@@ -215,7 +225,7 @@ impl Fonts {
 }
 
 struct App {
-    cfg: Config, config_path: PathBuf, config_mtime: Option<u64>,
+    cfg: Config, config_path: PathBuf, config_mtime: Option<u64>, config_error: Option<String>,
     now_secs: u64, hover: bool, tracking: bool, scale: f64,
     fonts: Fonts, icon: HICON, peak: bool, tip: String,
 }
@@ -273,17 +283,25 @@ fn valid_date(s: &str) -> bool {
     if b.len() != 10 || b[4] != b'-' || b[7] != b'-' { return false; }
     let digits = |r: std::ops::Range<usize>| b[r].iter().all(|c| c.is_ascii_digit());
     if !digits(0..4) || !digits(5..7) || !digits(8..10) { return false; }
+    let year: u32 = s[0..4].parse().unwrap_or(0);
     let month: u32 = s[5..7].parse().unwrap_or(0);
     let day: u32 = s[8..10].parse().unwrap_or(0);
-    (1..=12).contains(&month) && (1..=31).contains(&day)
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=max_day).contains(&day)
 }
 
 fn file_mtime_secs(path: &Path) -> Option<u64> {
     fs::metadata(path).ok()?.modified().ok()?.duration_since(UNIX_EPOCH).ok().map(|d| d.as_secs())
 }
 
-fn load_config(path: &Path) -> Result<Config, String> {
-    let text = fs::read_to_string(path).map_err(|e| format!("{}: {}", path.display(), e))?;
+fn parse_config(text: &str) -> Result<Config, String> {
     let text = text.trim_start_matches('\u{feff}');
     let mut windows = Vec::new();
     let mut holidays = Vec::new();
@@ -300,6 +318,7 @@ fn load_config(path: &Path) -> Result<Config, String> {
                 if !holidays.iter().any(|h| h == value) { holidays.push(value.to_string()); }
             }
             "discount" => {
+                if discount.is_some() { return Err(format!("строка {}: повторный discount", idx + 1)); }
                 discount = Some(value.parse::<f64>().map_err(|_| format!("строка {}: плохая скидка '{}'", idx + 1, value))?);
             }
             other => return Err(format!("строка {}: неизвестный ключ '{}'", idx + 1, other)),
@@ -310,6 +329,11 @@ fn load_config(path: &Path) -> Result<Config, String> {
         return Err(format!("discount должен быть от 0 до 1, сейчас {}", discount));
     }
     Ok(Config { windows, holidays, discount })
+}
+
+fn load_config(path: &Path) -> Result<Config, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("{}: {}", path.display(), e))?;
+    parse_config(&text)
 }
 
 fn find_config() -> Option<PathBuf> {
@@ -361,12 +385,17 @@ fn is_peak(t: &Utc, cfg: &Config) -> bool {
     false
 }
 
+fn scan_limit_minutes(cfg: &Config) -> u64 {
+    // N праздников могут отменить пик только в N неделях; ещё одна неделя гарантирует смену статуса.
+    (7 * 1440u64).saturating_mul(cfg.holidays.len() as u64 + 1)
+}
+
 fn next_change(now_secs: u64, cfg: &Config, current: bool) -> Option<(u64, bool)> {
     let base = now_secs - now_secs % 60;
-    for i in 1..=(8 * 1440) {
-        let t = utc_from_unix(base + i * 60);
-        let peak = is_peak(&t, cfg);
-        if peak != current { return Some((base + i * 60, peak)); }
+    for i in 1..=scan_limit_minutes(cfg) {
+        let t = base + i * 60;
+        let peak = is_peak(&utc_from_unix(t), cfg);
+        if peak != current { return Some((t, peak)); }
     }
     None
 }
@@ -377,16 +406,16 @@ fn discount_window(now_secs: u64, cfg: &Config) -> Option<(u64, u64)> {
     let base = now_secs - now_secs % 60;
     if now_peak {
         let start = next_change(now_secs, cfg, true)?.0;
-        let end = next_change(start, cfg, false).map(|c| c.0).unwrap_or(start + 8 * 86400);
+        let end = next_change(start, cfg, false)?.0;
         Some((start, end))
     } else {
         let end = next_change(now_secs, cfg, false)?.0;
         let mut start = None;
-        for i in 1..=(8 * 1440) {
+        for i in 1..=scan_limit_minutes(cfg) {
             let t = base.saturating_sub(i * 60);
             if is_peak(&utc_from_unix(t), cfg) { start = Some(t + 60); break; }
         }
-        Some((start.unwrap_or(base.saturating_sub(8 * 86400)), end))
+        start.map(|start| (start, end))
     }
 }
 
@@ -410,25 +439,23 @@ fn discount_text(cfg: &Config, now_secs: u64) -> (String, String) {
     if cfg.windows.is_empty() {
         return ("СКИДКА ВСЁ ВРЕМЯ".to_string(), format!("пиковых окон нет, множитель ×{}", cfg.discount));
     }
-    let now = utc_from_unix(now_secs);
-    let peak = is_peak(&now, cfg);
-    if !peak && now.weekday >= 5 {
-        return ("СЕЙЧАС ВЫХОДНЫЕ".to_string(), format!("действует скидка {}", percent(cfg.discount)));
-    }
-    if let Some((start, end)) = discount_window(now_secs, cfg) {
-        let (sh, sm) = unsafe { local_hm(start) };
-        let (eh, em) = unsafe { local_hm(end) };
-        let head = format!("СКИДКА С {:02}:{:02} ДО {:02}:{:02}", sh, sm, eh, em);
-        let sub = if peak {
-            let delta = (start.saturating_sub(now_secs) + 59) / 60;
-            format!("сейчас полная цена, начнётся через {} ч {:02} мин", delta / 60, delta % 60)
-        } else {
-            format!("сейчас скидка {} по местному времени", percent(cfg.discount))
-        };
-        (head, sub)
+    let peak = is_peak(&utc_from_unix(now_secs), cfg);
+    let Some((start, end)) = discount_window(now_secs, cfg) else {
+        if peak {
+            return ("СКИДКА НЕ ДЕЙСТВУЕТ".to_string(), "сейчас и далее полная цена".to_string());
+        }
+        return ("СКИДКА ВСЁ ВРЕМЯ".to_string(), format!("сейчас скидка {}", percent(cfg.discount)));
+    };
+    let (sh, sm) = unsafe { local_hm(start) };
+    let (eh, em) = unsafe { local_hm(end) };
+    let head = format!("СКИДКА С {:02}:{:02} ДО {:02}:{:02}", sh, sm, eh, em);
+    let sub = if peak {
+        let delta = (start.saturating_sub(now_secs) + 59) / 60;
+        format!("сейчас полная цена, начнётся через {} ч {:02} мин", delta / 60, delta % 60)
     } else {
-        ("СКИДКА ВСЁ ВРЕМЯ".to_string(), format!("пиковых окон нет, множитель ×{}", cfg.discount))
-    }
+        format!("сейчас скидка {} по местному времени", percent(cfg.discount))
+    };
+    (head, sub)
 }
 
 fn wide(s: &str) -> Vec<u16> { s.encode_utf16().collect() }
@@ -498,8 +525,12 @@ unsafe fn paint(hwnd: HWND) {
     card(mem_dc, sc(20, s), sc(196, s), sc(420, s), sc(108, s), sc(12, s), SURFACE, BORDER);
     text(mem_dc, "КОГДА СКИДКА, МЕСТНОЕ ВРЕМЯ", sc(40, s), sc(212, s), sc(380, s), sc(14, s), f.header, MUTED, 0);
     let (head, sub) = discount_text(&a.cfg, a.now_secs);
+    let (sub, sub_color) = match &a.config_error {
+        Some(err) => (format!("конфиг не применён: {}", err), RED),
+        None => (sub, SECONDARY),
+    };
     text(mem_dc, &head, sc(38, s), sc(230, s), sc(390, s), sc(34, s), f.mono_big, TEXT, 0);
-    text(mem_dc, &sub, sc(40, s), sc(268, s), sc(380, s), sc(18, s), f.small, SECONDARY, 0);
+    text(mem_dc, &sub, sc(40, s), sc(268, s), sc(380, s), sc(18, s), f.small, sub_color, 0);
 
     let (bx, by, bw, bh) = button_rect(s);
     card(mem_dc, bx, by, bw, bh, sc(8, s), if a.hover { ACCENT_HOVER } else { ACCENT }, ACCENT);
@@ -560,10 +591,16 @@ unsafe fn tray_data(hwnd: HWND, icon: HICON, tip: &str) -> NotifyIconDataW {
     data
 }
 
-fn tray_tip(cfg: &Config, now_secs: u64) -> String {
+fn tray_tip(cfg: &Config, now_secs: u64, config_error: Option<&str>) -> String {
     let peak = is_peak(&utc_from_unix(now_secs), cfg);
     let (head, _) = discount_text(cfg, now_secs);
-    if peak { format!("DeepSeek: полная цена, {}", head.to_lowercase()) } else { format!("DeepSeek: скидка {}, {}", percent(cfg.discount), head.to_lowercase()) }
+    let mut tip = if peak {
+        format!("DeepSeek: полная цена, {}", head.to_lowercase())
+    } else {
+        format!("DeepSeek: скидка {}, {}", percent(cfg.discount), head.to_lowercase())
+    };
+    if config_error.is_some() { tip.push_str(" | конфиг не применён"); }
+    tip
 }
 
 unsafe fn show_window(hwnd: HWND) {
@@ -599,18 +636,26 @@ unsafe fn tray_menu(hwnd: HWND) {
 
 unsafe fn refresh(hwnd: HWND) {
     let Some(a) = app() else { return; };
+    let old_minute = a.now_secs / 60;
     if let Ok(d) = SystemTime::now().duration_since(UNIX_EPOCH) { a.now_secs = d.as_secs(); }
+    let minute_changed = old_minute != a.now_secs / 60;
+
+    let mut config_changed = false;
     if let Some(mtime) = file_mtime_secs(&a.config_path) {
         if Some(mtime) != a.config_mtime {
-            if let Ok(new_cfg) = load_config(&a.config_path) {
-                a.cfg = new_cfg;
-                a.config_mtime = Some(mtime);
-                a.tip.clear();
+            a.config_mtime = Some(mtime);
+            config_changed = true;
+            match load_config(&a.config_path) {
+                Ok(new_cfg) => { a.cfg = new_cfg; a.config_error = None; }
+                Err(e) => { a.config_error = Some(e); }
             }
+            a.tip.clear();
         }
     }
+    if !minute_changed && !config_changed { return; }
+
     let peak = is_peak(&utc_from_unix(a.now_secs), &a.cfg);
-    let tip = tray_tip(&a.cfg, a.now_secs);
+    let tip = tray_tip(&a.cfg, a.now_secs, a.config_error.as_deref());
     let mut changed = false;
     if peak != a.peak {
         a.peak = peak;
@@ -655,6 +700,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_SIZE => { if wp == SIZE_MINIMIZED { ShowWindow(hwnd, SW_HIDE); } 0 }
         WM_CLOSE => { ShowWindow(hwnd, SW_HIDE); 0 }
+        WM_QUERYENDSESSION => 1,
+        WM_ENDSESSION => { if wp != 0 { DestroyWindow(hwnd); } 0 }
         WM_DESTROY => {
             KillTimer(hwnd, TIMER_ID);
             if let Some(&ptr_val) = APP_PTR.get() {
@@ -679,6 +726,18 @@ unsafe fn message_box(text_str: &str, title: &str) {
 fn main() {
     unsafe {
         SetProcessDPIAware();
+
+        let mutex_name = wide0(INSTANCE_MUTEX);
+        SetLastError(0);
+        let instance_mutex = CreateMutexW(ptr::null_mut(), 0, mutex_name.as_ptr());
+        if !instance_mutex.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
+            let class_name = wide0(WINDOW_CLASS);
+            let existing = FindWindowW(class_name.as_ptr(), ptr::null());
+            if !existing.is_null() { show_window(existing); }
+            CloseHandle(instance_mutex);
+            return;
+        }
+
         let screen = GetDC(ptr::null_mut());
         let scale = GetDeviceCaps(screen, 88) as f64 / 96.0;
         ReleaseDC(ptr::null_mut(), screen);
@@ -694,7 +753,7 @@ fn main() {
         let config_mtime = file_mtime_secs(&config_path);
 
         let instance = GetModuleHandleW(ptr::null());
-        let class_name = wide0("DeepSeekPeakWindow");
+        let class_name = wide0(WINDOW_CLASS);
         let title = wide0("DeepSeek API — цена");
         let icon_big = icon_from_ico(APP_ICO, GetSystemMetrics(11));
         let icon_small = icon_from_ico(APP_ICO, GetSystemMetrics(49));
@@ -730,7 +789,7 @@ fn main() {
         let now_secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let peak = is_peak(&utc_from_unix(now_secs), &cfg);
         let boxed = Box::into_raw(Box::new(App {
-            cfg, config_path, config_mtime, now_secs, hover: false, tracking: false, scale,
+            cfg, config_path, config_mtime, config_error: None, now_secs, hover: false, tracking: false, scale,
             fonts, icon: tray_icon(peak, small_tray_size()), peak, tip: String::new(),
         }));
         let _ = APP_PTR.set(boxed as usize);
@@ -741,7 +800,7 @@ fn main() {
         SetWindowPos(hwnd, ptr::null_mut(), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0004 | 0x0020);
 
         if let Some(a) = app() {
-            a.tip = tray_tip(&a.cfg, a.now_secs);
+            a.tip = tray_tip(&a.cfg, a.now_secs, None);
             let data = tray_data(hwnd, a.icon, &a.tip);
             if Shell_NotifyIconW(NIM_ADD, &data) == 0 {
                 message_box("Не удалось добавить иконку в трей.", "DeepSeek API — цена");
@@ -760,6 +819,17 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unix_utc(year: i64, month: u32, day: u32, hour: u32, minute: u32) -> u64 {
+        let y = year - i64::from(month <= 2);
+        let era = if y >= 0 { y } else { y - 399 } / 400;
+        let yoe = y - era * 400;
+        let doy = (153 * (month as i64 + if month > 2 { -3 } else { 9 }) + 2) / 5 + day as i64 - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146097 + doe - 719468;
+        (days * 86400 + hour as i64 * 3600 + minute as i64 * 60) as u64
+    }
+
     #[test]
     fn test_parse_and_peak() {
         let w = parse_peak("01:00-04:00 Mon-Fri").unwrap();
@@ -770,5 +840,65 @@ mod tests {
         assert!(!is_peak(&hol, &cfg));
         let mon_peak = utc_from_unix(1767578400);
         assert!(is_peak(&mon_peak, &cfg));
+    }
+
+    #[test]
+    fn test_valid_date() {
+        assert!(valid_date("2026-01-01"));
+        assert!(valid_date("2024-02-29"));
+        assert!(valid_date("2000-02-29"));
+        assert!(!valid_date("2026-02-29"));
+        assert!(!valid_date("1900-02-29"));
+        assert!(!valid_date("2026-02-31"));
+        assert!(!valid_date("2026-04-31"));
+        assert!(!valid_date("2026-13-01"));
+        assert!(!valid_date("2026-00-01"));
+    }
+
+    #[test]
+    fn test_parse_config_errors() {
+        let err = match parse_config("peak = 01:00-04:00 Mon-Fri\ndiscount = 0.5\ndiscount = 0.4\n") {
+            Err(e) => e,
+            Ok(_) => panic!("повторный discount принят"),
+        };
+        assert!(err.contains("повторный discount"), "{}", err);
+        assert!(parse_config("peak = 01:00-04:00 Mon-Fri\nholiday = 2026-02-29\ndiscount = 0.5\n").is_err());
+        let cfg = parse_config("\u{feff}peak = 01:00-04:00 Mon-Fri\nholiday = 2024-02-29\ndiscount = 0.5\n").unwrap();
+        assert_eq!(cfg.windows.len(), 1);
+        assert_eq!(cfg.holidays, vec!["2024-02-29".to_string()]);
+    }
+
+    #[test]
+    fn test_weekend_discount_text() {
+        let cfg = parse_config("peak = 01:00-04:00 Mon-Fri\ndiscount = 0.5\n").unwrap();
+        let (head, sub) = discount_text(&cfg, unix_utc(2026, 1, 3, 12, 0));
+        assert!(head.starts_with("СКИДКА С "), "{}", head);
+        assert!(sub.contains("сейчас скидка 50%"), "{}", sub);
+    }
+
+    #[test]
+    fn test_long_holiday_window() {
+        let cfg = parse_config(
+            "peak = 01:00-04:00 Mon-Fri\n\
+             discount = 0.5\n\
+             holiday = 2026-01-05\nholiday = 2026-01-06\nholiday = 2026-01-07\n\
+             holiday = 2026-01-08\nholiday = 2026-01-09\nholiday = 2026-01-12\n\
+             holiday = 2026-01-13\nholiday = 2026-01-14\nholiday = 2026-01-15\n",
+        ).unwrap();
+        let expected = Some((unix_utc(2026, 1, 2, 4, 0), unix_utc(2026, 1, 16, 1, 0)));
+        assert_eq!(discount_window(unix_utc(2026, 1, 3, 12, 0), &cfg), expected);
+        assert_eq!(discount_window(unix_utc(2026, 1, 13, 12, 0), &cfg), expected);
+        assert_eq!(
+            discount_window(unix_utc(2026, 1, 16, 2, 0), &cfg),
+            Some((unix_utc(2026, 1, 16, 4, 0), unix_utc(2026, 1, 19, 1, 0)))
+        );
+    }
+
+    #[test]
+    fn test_always_peak_text() {
+        let cfg = parse_config("peak = 00:00-00:00 Daily\ndiscount = 0.5\n").unwrap();
+        let now = unix_utc(2026, 1, 3, 12, 0);
+        assert!(is_peak(&utc_from_unix(now), &cfg));
+        assert_eq!(discount_text(&cfg, now).0, "СКИДКА НЕ ДЕЙСТВУЕТ");
     }
 }

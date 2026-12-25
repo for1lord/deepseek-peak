@@ -8,9 +8,12 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-changed=assets/app.ico");
 
-    // libunwind.dll не является частью Windows: привязываем статический архив,
-    // иначе exe требует libunwind.dll из llvm-mingw рядом с собой.
-    println!("cargo:rustc-link-lib=static=unwind");
+    // libunwind.dll не является частью Windows: привязываем статический архив
+    // для gnu-тулчейна, иначе exe требует libunwind.dll рядом с собой.
+    println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_ENV");
+    if env::var("CARGO_CFG_TARGET_ENV").map(|v| v == "gnu").unwrap_or(false) {
+        println!("cargo:rustc-link-lib=static=unwind");
+    }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let ico = fs::canonicalize("assets/app.ico").expect("assets/app.ico");
